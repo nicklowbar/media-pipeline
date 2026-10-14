@@ -318,11 +318,15 @@ async fn worker_loop<W: Worker>(
         if !w.handles_own_completion() {
             match result {
                 Ok(()) => {
+                    ::metrics::counter!("media_pipeline_worker_completions_total",
+                        "worker" => w.name(), "status" => "success").increment(1);
                     db.set_directory_state(claim.id, w.success_state())?;
                     info!(worker = w.name(), slot = slot_id, dir_id = claim.id,
                           "worker: complete");
                 }
                 Err(e) => {
+                    ::metrics::counter!("media_pipeline_worker_completions_total",
+                        "worker" => w.name(), "status" => "error").increment(1);
                     let msg = format!("{} failed: {}", w.name(), e);
                     let _ = db.set_directory_error(claim.id, w.failure_state(), &msg);
                     error!(worker = w.name(), slot = slot_id, dir_id = claim.id, error = %e,

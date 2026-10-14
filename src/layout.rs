@@ -177,6 +177,7 @@ mod tests {
             },
             metadata: crate::config::MetadataConfig::default(),
             sync: crate::config::SyncConfig::default(),
+            metrics: Default::default(),
         }
     }
 

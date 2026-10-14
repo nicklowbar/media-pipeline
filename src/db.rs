@@ -112,6 +112,7 @@ impl FileState {
 pub struct FileRow {
     pub id: i64,
     pub dir_id: i64,
+    pub category: String,
     pub rel_path: String,
     pub staging_path: String,
     pub remote_path: String,
@@ -996,7 +997,7 @@ impl Database {
 
         // Step 2: fetch directory columns for the returned file id.
         let row = conn.query_row(
-            "SELECT fd.id, fd.dir_id, fd.rel_path, d.staging_path, d.remote_path
+            "SELECT fd.id, fd.dir_id, d.category, fd.rel_path, d.staging_path, d.remote_path
                FROM file_downloads fd
                JOIN directories d ON d.id = fd.dir_id
               WHERE fd.id = ?1",
@@ -1004,9 +1005,10 @@ impl Database {
             |r| Ok(FileRow {
                 id: r.get(0)?,
                 dir_id: r.get(1)?,
-                rel_path: r.get(2)?,
-                staging_path: r.get(3)?,
-                remote_path: r.get(4)?,
+                category: r.get(2)?,
+                rel_path: r.get(3)?,
+                staging_path: r.get(4)?,
+                remote_path: r.get(5)?,
             }),
         )?;
 
@@ -1092,7 +1094,7 @@ impl Database {
     pub fn get_file_row(&self, file_id: i64) -> anyhow::Result<FileRow> {
         let conn = self.conn.lock().unwrap();
         let row = conn.query_row(
-            "SELECT fd.id, fd.dir_id, fd.rel_path, d.staging_path, d.remote_path
+            "SELECT fd.id, fd.dir_id, d.category, fd.rel_path, d.staging_path, d.remote_path
                FROM file_downloads fd
                JOIN directories d ON d.id = fd.dir_id
               WHERE fd.id = ?1",
@@ -1101,9 +1103,10 @@ impl Database {
                 Ok(FileRow {
                     id: row.get(0)?,
                     dir_id: row.get(1)?,
-                    rel_path: row.get(2)?,
-                    staging_path: row.get(3)?,
-                    remote_path: row.get(4)?,
+                    category: row.get(2)?,
+                    rel_path: row.get(3)?,
+                    staging_path: row.get(4)?,
+                    remote_path: row.get(5)?,
                 })
             },
         )?;
@@ -1350,6 +1353,25 @@ impl Database {
         let conn = self.conn.lock().unwrap();
         let mut stmt = conn.prepare(
             "SELECT state, COUNT(*) FROM directories GROUP BY state"
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+        })?;
+
+        let mut results = Vec::new();
+        for row in rows {
+            results.push(row?);
+        }
+        Ok(results)
+    }
+
+    /// Count files by their download state (same shape as
+    /// `count_directories_by_state`). Backs the `files_by_state`
+    /// metrics gauges.
+    pub fn count_files_by_state(&self) -> anyhow::Result<Vec<(String, i64)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT state, COUNT(*) FROM file_downloads GROUP BY state"
         )?;
         let rows = stmt.query_map([], |row| {
             Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))

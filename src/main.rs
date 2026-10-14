@@ -9,6 +9,7 @@ mod db;
 mod layout;
 mod library;
 mod metadata;
+mod metrics;
 mod plex;
 mod pipeline;
 mod policy;
@@ -92,8 +93,21 @@ async fn main() -> anyhow::Result<()> {
 
     match &cli.command {
         Commands::Run => {
+            // Prometheus endpoint: daemon deployments opt in via
+            // [metrics].enabled or MEDIA_PIPELINE_METRICS_ENABLED.
+            if let Some(addr) = config.metrics_addr() {
+                if let Err(e) = metrics::init(addr, &db) {
+                    warn!(error = %e, "metrics init failed; continuing without metrics");
+                }
+            }
+
             loop {
-                pipeline::run_full(&config, &db).await?;
+                if let Err(e) = pipeline::run_full(&config, &db).await {
+                    // A failed run is already recorded in the run
+                    // gauges/counters by run_full; propagate and stop.
+                    return Err(e);
+                }
+                metrics::note_last_sync_success();
 
                 match interval {
                     Some(dur_str) => {

@@ -56,7 +56,35 @@ use crate::worker_pool::{AnalyzeSlotWorker, Worker, WorkerPool};
 ///
 /// Rename and move pools are disabled pending the CIFS
 /// permission fix on physalis — see the module-level docs.
+///
+/// Publishes the per-run gauges (`run_info`, `run_duration_seconds`,
+/// `run_files_synced`) and the `runs_total` counter, keyed by a
+/// `run_id` label (unix seconds at run start) so a dashboard table
+/// can show recent runs.
 pub async fn run_full(config: &Config, db: &Database) -> anyhow::Result<()> {
+    let run_id = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs().to_string())
+        .unwrap_or_else(|_| "unknown".to_string());
+    let started = std::time::Instant::now();
+
+    let result = run_full_inner(config, db).await;
+
+    let succeeded = result.is_ok();
+    let files_synced = crate::metrics::take_files_synced();
+    ::metrics::gauge!("media_pipeline_run_info", "run_id" => run_id.clone())
+        .set(if succeeded { 1.0 } else { 0.0 });
+    ::metrics::gauge!("media_pipeline_run_files_synced", "run_id" => run_id.clone())
+        .set(files_synced as f64);
+    ::metrics::gauge!("media_pipeline_run_duration_seconds", "run_id" => run_id)
+        .set(started.elapsed().as_secs_f64());
+    ::metrics::counter!("media_pipeline_runs_total", "status" => if succeeded { "success" } else { "failed" })
+        .increment(1);
+
+    result
+}
+
+async fn run_full_inner(config: &Config, db: &Database) -> anyhow::Result<()> {
     // Wrap the config in an Arc so the per-slot workers can
     // hold a reference. The downloader pool's per-slot workers
     // (constructed inside `SyncEngine::new`) also hold an Arc
@@ -100,12 +128,22 @@ pub async fn run_full(config: &Config, db: &Database) -> anyhow::Result<()> {
     // channel.
     for (category_name, _) in &config.categories {
         info!(category = %category_name, "syncing category");
-        if let Err(e) = sync_engine.sync_category(category_name, db).await {
-            tracing::error!(category = %category_name, error = %e, "category sync failed");
-            // Continue with other categories rather than
-            // failing the whole pipeline; the DB is the
-            // source of truth and a per-category failure
-            // doesn't poison the rest.
+        match sync_engine.sync_category(category_name, db).await {
+            Ok(()) => {
+                ::metrics::counter!("media_pipeline_category_sync_total",
+                    "category" => category_name.clone(), "status" => "success").increment(1);
+            }
+            Err(e) => {
+                tracing::error!(category = %category_name, error = %e, "category sync failed");
+                ::metrics::counter!("media_pipeline_category_sync_total",
+                    "category" => category_name.clone(), "status" => "failed").increment(1);
+                ::metrics::counter!("media_pipeline_category_errors_total",
+                    "category" => category_name.clone()).increment(1);
+                // Continue with other categories rather than
+                // failing the whole pipeline; the DB is the
+                // source of truth and a per-category failure
+                // doesn't poison the rest.
+            }
         }
     }
 
@@ -176,10 +214,14 @@ async fn trigger_plex_scans(config: &Config, db: &Database) -> anyhow::Result<()
                 info!(category = %dir.category, section = section_key, "triggering plex scan");
                 match plex::trigger_scan(config, section_key).await {
                     Ok(()) => {
+                        ::metrics::counter!("media_pipeline_plex_scans_total",
+                            "section" => section_key.to_string(), "status" => "success").increment(1);
                         db.set_plex_scan_at(dir.id)?;
                         info!(category = %dir.category, "plex scan triggered");
                     }
                     Err(e) => {
+                        ::metrics::counter!("media_pipeline_plex_scans_total",
+                            "section" => section_key.to_string(), "status" => "failed").increment(1);
                         warn!(category = %dir.category, error = %e, "plex scan failed");
                     }
                 }
@@ -245,6 +287,7 @@ mod tests {
             categories,
             metadata: MetadataConfig::default(),
             sync: SyncConfig::default(),
+            metrics: Default::default(),
         }
     }
 

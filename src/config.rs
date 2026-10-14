@@ -1,4 +1,5 @@
 use std::collections::HashMap;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 
 use anyhow::Context;
@@ -41,6 +42,11 @@ pub mod env {
     /// deployments where the TOML is shared across instances and a
     /// per-instance group tag is needed.
     pub const GROUP_NAME: &str = "MEDIA_PIPELINE_GROUP_NAME";
+    /// Enable the Prometheus `/metrics` endpoint. Accepts "true"/"1"
+    /// or "false"/"0"; invalid values are ignored.
+    pub const METRICS_ENABLED: &str = "MEDIA_PIPELINE_METRICS_ENABLED";
+    /// Port for the `/metrics` endpoint (TOML `[metrics].port`).
+    pub const METRICS_PORT: &str = "MEDIA_PIPELINE_METRICS_PORT";
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -58,6 +64,11 @@ pub struct Config {
     /// pipeline uses `NoopLookup` (no API calls).
     #[serde(default)]
     pub metadata: MetadataConfig,
+    /// Prometheus `/metrics` endpoint. Defaults to disabled; the
+    /// daemon deployment opts in via TOML or the env vars named in
+    /// the `env` module.
+    #[serde(default)]
+    pub metrics: MetricsConfig,
     /// Sync-phase tunables: retry budgets, concurrency, etc.
     /// Optional — every field has an in-code default so an
     /// omitted `[sync]` block is a no-op.
@@ -170,6 +181,24 @@ pub struct SyncConfig {
     pub max_download_retries: Option<u32>,
 }
 
+/// Prometheus endpoint knobs. Disabled by default — the one-shot
+/// cron invocation has no process for Prometheus to scrape — and
+/// enabled per-deployment (the physalis daemon compose sets
+/// `MEDIA_PIPELINE_METRICS_ENABLED=true`).
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct MetricsConfig {
+    #[serde(default)]
+    pub enabled: bool,
+    /// Port for the `/metrics` endpoint. Defaults to 9898.
+    #[serde(default)]
+    pub port: Option<u16>,
+    /// Bind address for the `/metrics` endpoint. Defaults to
+    /// "0.0.0.0" (the physalis daemon publishes the port on the
+    /// host's LAN IP).
+    #[serde(default)]
+    pub bind: Option<String>,
+}
+
 impl Config {
     /// Resolved max-retry budget. The TOML value (when set)
     /// wins, else the in-code default of 2. The env-var
@@ -177,6 +206,23 @@ impl Config {
     /// and lands here as a direct field value.
     pub fn max_download_retries(&self) -> u32 {
         self.sync.max_download_retries.unwrap_or(2)
+    }
+
+    /// Resolved listen address for the `/metrics` endpoint, or None
+    /// when the endpoint is disabled. Defaults: bind "0.0.0.0",
+    /// port 9898.
+    pub fn metrics_addr(&self) -> Option<SocketAddr> {
+        if !self.metrics.enabled {
+            return None;
+        }
+        let port = self.metrics.port.unwrap_or(9898);
+        let bind = self
+            .metrics
+            .bind
+            .as_deref()
+            .and_then(|b| b.parse::<IpAddr>().ok())
+            .unwrap_or(IpAddr::V4(Ipv4Addr::UNSPECIFIED));
+        Some(SocketAddr::new(bind, port))
     }
 }
 
@@ -223,6 +269,8 @@ impl Config {
         }
         // Sync-phase tunables. Apply after TOML parse so env wins.
         apply_env_u32(&mut self.sync.max_download_retries, env::SYNC_MAX_DOWNLOAD_RETRIES);
+        apply_env_bool(&mut self.metrics.enabled, env::METRICS_ENABLED);
+        apply_env_u16(&mut self.metrics.port, env::METRICS_PORT);
         // Group name. Apply after TOML parse so env wins. An
         // unset env var leaves the TOML value (or the in-code
         // default of "REPACK") alone.
@@ -325,6 +373,21 @@ fn apply_env_option_string(target: &mut Option<String>, var: &str) {
     if let Ok(value) = std::env::var(var) {
         if !value.is_empty() {
             *target = Some(value);
+        }
+    }
+}
+
+/// bool-flavored version of the apply_env helpers. Accepts
+/// "true"/"1" and "false"/"0"; any other value is ignored (typo
+/// guard: a bad value shouldn't flip a deliberate TOML setting).
+fn apply_env_bool(target: &mut bool, var: &str) {
+    if let Ok(value) = std::env::var(var) {
+        if !value.is_empty() {
+            match value.to_ascii_lowercase().as_str() {
+                "true" | "1" => *target = true,
+                "false" | "0" => *target = false,
+                _ => {}
+            }
         }
     }
 }
@@ -1116,5 +1179,102 @@ library_folder = "Movies"
         std::env::remove_var(env::SSH_USER);
         std::env::remove_var(env::SSH_KEY);
         std::env::remove_var(env::SSH_REMOTE_BASE);
+    }
+
+    #[test]
+    fn test_metrics_defaults_off() {
+        let toml = r#"
+[ssh]
+host = "downloads.example.com"
+user = "mediapipe"
+private_key_path = "/root/.ssh/id_rsa"
+remote_base_path = "/srv/data/media"
+
+[database]
+path = "/data/pipeline.db"
+
+[paths]
+staging = "/staging"
+library = "/library"
+
+[plex]
+url = "http://plex:32400"
+
+[categories.movies]
+remote_dir = "movies"
+library_folder = "Movies"
+"#;
+        let _guard = ENV_LOCK.lock().unwrap();
+        std::env::remove_var(env::METRICS_ENABLED);
+        std::env::remove_var(env::METRICS_PORT);
+        let temp = create_temp_config(toml);
+        let config = Config::load(temp.path()).unwrap();
+        assert!(!config.metrics.enabled);
+        assert!(config.metrics_addr().is_none());
+    }
+
+    #[test]
+    fn test_metrics_toml_and_env_overrides() {
+        let toml = r#"
+[ssh]
+host = "downloads.example.com"
+user = "mediapipe"
+private_key_path = "/root/.ssh/id_rsa"
+remote_base_path = "/srv/data/media"
+
+[database]
+path = "/data/pipeline.db"
+
+[paths]
+staging = "/staging"
+library = "/library"
+
+[plex]
+url = "http://plex:32400"
+
+[categories.movies]
+remote_dir = "movies"
+library_folder = "Movies"
+
+[metrics]
+enabled = true
+port = 1234
+bind = "127.0.0.1"
+"#;
+        let _guard = ENV_LOCK.lock().unwrap();
+
+        // Case 1: TOML only → address from TOML, defaults for unset fields.
+        let temp = create_temp_config(toml);
+        std::env::remove_var(env::METRICS_ENABLED);
+        std::env::remove_var(env::METRICS_PORT);
+        let config = Config::load(temp.path()).unwrap();
+        assert_eq!(
+            config.metrics_addr(),
+            Some("127.0.0.1:1234".parse().unwrap())
+        );
+
+        // Case 2: env port wins over TOML.
+        std::env::set_var(env::METRICS_PORT, "2233");
+        let mut config = Config::load(temp.path()).unwrap();
+        config.apply_env_overrides();
+        assert_eq!(
+            config.metrics_addr(),
+            Some("127.0.0.1:2233".parse().unwrap())
+        );
+
+        // Case 3: env enabled=false wins over TOML enabled=true.
+        std::env::set_var(env::METRICS_ENABLED, "false");
+        let mut config = Config::load(temp.path()).unwrap();
+        config.apply_env_overrides();
+        assert!(config.metrics_addr().is_none());
+
+        // Case 4: an unrecognized enabled value is ignored (typo guard)
+        // and the TOML value stands.
+        std::env::set_var(env::METRICS_ENABLED, "yes please");
+        let mut config = Config::load(temp.path()).unwrap();
+        config.apply_env_overrides();
+        assert!(config.metrics.enabled);
+        std::env::remove_var(env::METRICS_ENABLED);
+        std::env::remove_var(env::METRICS_PORT);
     }
 }

@@ -14,6 +14,7 @@ use tracing::{debug, error, info, trace, warn};
 
 use crate::config::Config;
 use crate::db::{Database, DirectoryRow, DirectoryState};
+use crate::metrics;
 use crate::worker_pool::{Worker, WorkerPool};
 
 const MAX_CONCURRENT_DOWNLOADS: usize = 4;
@@ -1496,6 +1497,10 @@ impl Worker for FileDownloaderSlotWorker {
             let remote = Path::new(&file_row.remote_path).join(&file_row.rel_path);
             let local = Path::new(&file_row.staging_path).join(&file_row.rel_path);
 
+            // Bytes moved this attempt: file size before/after. A resumed
+            // file's prior partial bytes are excluded by the delta.
+            let pre_bytes = fs::metadata(&local).await.map(|m| m.len()).unwrap_or(0);
+
             let result = download_file(
                 &raw,
                 &handle,
@@ -1510,11 +1515,23 @@ impl Worker for FileDownloaderSlotWorker {
 
             match result {
                 Ok(()) => {
+                    let transferred = fs::metadata(&local)
+                        .await
+                        .map(|m| m.len())
+                        .unwrap_or(pre_bytes)
+                        .saturating_sub(pre_bytes);
+                    ::metrics::counter!("media_pipeline_download_bytes_total", "category" => file_row.category.clone())
+                        .increment(transferred);
+                    ::metrics::counter!("media_pipeline_files_synced_total", "category" => file_row.category.clone())
+                        .increment(1);
+                    let _ = metrics::bump_files_synced();
                     db.set_file_synced(file_id)?;
                     db.try_complete_directory(file_row.dir_id)?;
                     Ok(())
                 }
                 Err(e) => {
+                    ::metrics::counter!("media_pipeline_files_failed_total", "category" => file_row.category.clone())
+                        .increment(1);
                     db.set_file_failed(file_id, &e.to_string())?;
                     // Don't fail the slot — one bad file shouldn't halt the worker.
                     Ok(())
@@ -2050,6 +2067,8 @@ pub(super) mod self_clone {
             }
         };
         info!(category = %category, count = remote_dirs.len(), "walker: remote directories found");
+        ::metrics::counter!("media_pipeline_directories_discovered_total", "category" => category.clone())
+            .increment(remote_dirs.len() as u64);
 
         for dir_name in &remote_dirs {
             let remote_dir = remote_base.join(dir_name);
@@ -2127,6 +2146,8 @@ pub(super) mod self_clone {
                 duration_secs = format!("{:.2}", walk_started.elapsed().as_secs_f64()),
                 "walker: directory walk complete"
             );
+            ::metrics::histogram!("media_pipeline_directory_walk_seconds", "category" => category.clone())
+                .record(walk_started.elapsed().as_secs_f64());
 
             // Per-file hashes from the remote. Best-effort: a
             // transport error here logs a WARN and proceeds with
@@ -4638,6 +4659,7 @@ mod tests {
             categories: HashMap::new(),
             metadata: crate::config::MetadataConfig::default(),
             sync: crate::config::SyncConfig::default(),
+            metrics: Default::default(),
         };
 
         // ---- 3. Establish Handle #1 (the production
@@ -4932,6 +4954,7 @@ mod tests {
             categories,
             metadata: crate::config::MetadataConfig::default(),
             sync: crate::config::SyncConfig::default(),
+            metrics: Default::default(),
         };
 
         // ---- 5. Establish Handle #1 via the production

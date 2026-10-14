@@ -22,6 +22,9 @@
 #   MEDIA_PIPELINE_SYNC_MAX_DOWNLOAD_RETRIES
 #                                 overrides [sync].max_download_retries
 #                                 (defaults to 2)
+#   MEDIA_PIPELINE_METRICS_ENABLED enables the Prometheus /metrics
+#                                  endpoint ("true"/"1"/"false"/"0")
+#   MEDIA_PIPELINE_METRICS_PORT   overrides [metrics].port (defaults to 9898)
 #
 # This file is shipped inside the container at /etc/media-pipeline/config.toml
 # and is the source of truth for the pipeline's *structure* (categories,
@@ -95,6 +98,17 @@ games = 7
 # retries entirely.
 [sync]
 # max_download_retries = 2
+
+# Prometheus metrics endpoint. Disabled by default; the daemon only
+# serves it when running with --interval (long-lived process). The
+# endpoint is a plain scrape listener on [metrics].bind:port and
+# Prometheus pulls it on its own schedule — see the monitoring stack
+# in HomeServers-Admin (file_sd target 192.168.0.188:9898).
+#
+# [metrics]
+# enabled = false
+# port = 9898
+# bind = "0.0.0.0"
 
 # Categories define where content comes from and where it goes.
 # Per-title ffprobe analysis still runs (records codec/resolution

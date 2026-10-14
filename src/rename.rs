@@ -1310,6 +1310,7 @@ mod tests {
             categories: std::collections::HashMap::new(),
             metadata: crate::config::MetadataConfig::default(),
             sync: crate::config::SyncConfig::default(),
+            metrics: Default::default(),
         }
     }
 
