@@ -57,10 +57,13 @@ use crate::worker_pool::{AnalyzeSlotWorker, Worker, WorkerPool};
 /// Rename and move pools are disabled pending the CIFS
 /// permission fix on physalis — see the module-level docs.
 ///
-/// Publishes the per-run gauges (`run_info`, `run_duration_seconds`,
-/// `run_files_synced`) and the `runs_total` counter, keyed by a
-/// `run_id` label (unix seconds at run start) so a dashboard table
-/// can show recent runs.
+/// Tracks the run for the metrics publisher: the run gauges
+/// (`run_info{status}`, `run_phase`, `run_category`, live
+/// `run_files_synced` and `run_duration_seconds`) publish mid-run
+/// on a 5s tick, finalize at run end, and `runs_total{status}`
+/// increments once per run. Runs are keyed by a `run_id` label
+/// (unix seconds at run start) so a dashboard table can show
+/// recent runs.
 pub async fn run_full(config: &Config, db: &Database) -> anyhow::Result<()> {
     let run_id = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -68,18 +71,11 @@ pub async fn run_full(config: &Config, db: &Database) -> anyhow::Result<()> {
         .unwrap_or_else(|_| "unknown".to_string());
     let started = std::time::Instant::now();
 
+    crate::metrics::begin_run(run_id.clone());
+
     let result = run_full_inner(config, db).await;
 
-    let succeeded = result.is_ok();
-    let files_synced = crate::metrics::take_files_synced();
-    ::metrics::gauge!("media_pipeline_run_info", "run_id" => run_id.clone())
-        .set(if succeeded { 1.0 } else { 0.0 });
-    ::metrics::gauge!("media_pipeline_run_files_synced", "run_id" => run_id.clone())
-        .set(files_synced as f64);
-    ::metrics::gauge!("media_pipeline_run_duration_seconds", "run_id" => run_id)
-        .set(started.elapsed().as_secs_f64());
-    ::metrics::counter!("media_pipeline_runs_total", "status" => if succeeded { "success" } else { "failed" })
-        .increment(1);
+    crate::metrics::end_run(&run_id, result.is_ok(), started.elapsed().as_secs_f64());
 
     result
 }
@@ -128,6 +124,8 @@ async fn run_full_inner(config: &Config, db: &Database) -> anyhow::Result<()> {
     // channel.
     for (category_name, _) in &config.categories {
         info!(category = %category_name, "syncing category");
+        crate::metrics::set_run_phase(crate::metrics::RunPhase::Sync);
+        crate::metrics::set_run_category(category_name);
         match sync_engine.sync_category(category_name, db).await {
             Ok(()) => {
                 ::metrics::counter!("media_pipeline_category_sync_total",
@@ -157,13 +155,16 @@ async fn run_full_inner(config: &Config, db: &Database) -> anyhow::Result<()> {
     // (The rename and move pools are gone — see the
     // module-level docs. When they're re-enabled, the
     // cascade will extend: analyze → rename → move.)
+    crate::metrics::set_run_phase(crate::metrics::RunPhase::Drain);
     sync_engine.drain_pool().await?;
     analyze_pool.signal_drain();
+    crate::metrics::set_run_phase(crate::metrics::RunPhase::Analyze);
     let _ = analyze_join.await??;
 
     // Sequential post-process. The per-section dedup in
     // `trigger_plex_scans` makes it a poor fit for the
     // worker pool model.
+    crate::metrics::set_run_phase(crate::metrics::RunPhase::Plex);
     trigger_plex_scans(&config, db).await?;
 
     info!("pipeline complete");
