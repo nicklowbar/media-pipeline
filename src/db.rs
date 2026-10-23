@@ -265,6 +265,13 @@ impl Database {
     pub fn open(path: &Path) -> anyhow::Result<Self> {
         let conn = Connection::open(path)
             .with_context(|| format!("failed to open SQLite database at {}", path.display()))?;
+        // SQLite enforces foreign keys (and ON DELETE CASCADE) only when
+        // this per-connection flag is set. Without it, a `directories`
+        // row deleted by hand leaves its `file_downloads` rows behind as
+        // unreachable orphans: `claim_file` and the failed-file listing
+        // both join on the parent, so the rows persist invisibly.
+        conn.pragma_update(None, "foreign_keys", true)
+            .context("failed to enable foreign key enforcement")?;
 
         let db = Database {
             conn: Arc::new(std::sync::Mutex::new(conn)),
@@ -564,6 +571,13 @@ impl Database {
     ///    `error_message` is cleared.
     /// 3. Otherwise the row is left untouched.
     ///
+    /// Rules 1 and 2 also re-arm the directory's `failed`
+    /// `file_downloads` rows: the directory is now (or may soon be) in
+    /// `detected`, and `claim_file` only claims `detected` file rows, so
+    /// a failed file must be reset alongside its parent or it can never
+    /// be retried. `downloading` rows are left to `stale_file_sweep`,
+    /// which distinguishes live workers from interrupted claims.
+    ///
     /// Returns the directory's `id` so callers can chain a follow-up
     /// write that needs the FK (e.g. `file_hashes`). On the
     /// `ON CONFLICT` (no-insert) path, `last_insert_rowid()` is not
@@ -586,11 +600,11 @@ impl Database {
         // a brand-new row there's no prior state, so we return
         // `None` to make the caller's "force re-hash?" decision
         // explicit (and to make the test assertable).
-        let prev_state: Option<String> = conn
+        let prev: Option<(String, Option<String>)> = conn
             .query_row(
-                "SELECT state FROM directories WHERE category = ?1 AND remote_path = ?2",
+                "SELECT state, manifest_hash FROM directories WHERE category = ?1 AND remote_path = ?2",
                 params![category, remote_path],
-                |row| row.get::<_, String>(0),
+                |row| Ok((row.get::<_, String>(0)?, row.get::<_, Option<String>>(1)?)),
             )
             .ok();
         conn.execute(
@@ -635,7 +649,34 @@ impl Database {
             params![category, remote_path],
             |row| row.get(0),
         )?;
-        Ok((id, prev_state))
+
+        // When the directory was reset to `detected` by this upsert
+        // (manifest changed, or a `sync_failed` recovery), re-arm its
+        // `failed` file rows so the download pool retries them. Without
+        // this, a once-failed file can never be claimed again: the
+        // completion path lets a directory finish with failed files, and
+        // no other code path resets them. `downloading` rows are left
+        // alone here even though the dir state moved — a live worker
+        // holds that claim and will report its own result; interrupted
+        // downloads are recovered by `stale_file_sweep`.
+        if let Some((prev_state, prev_hash)) = prev {
+            // The `NULL != x` SQL comparison in the directory upsert is
+            // false, so a NULL prior manifest hash must not count as a
+            // change here either.
+            let dir_reset = prev_state == "sync_failed"
+                || prev_hash.as_deref().is_some_and(|h| h != manifest_hash);
+            if dir_reset {
+                conn.execute(
+                    r#"UPDATE file_downloads
+                          SET state = 'detected', downloading_at = NULL, error_message = NULL
+                        WHERE dir_id = ?1 AND state = 'failed'"#,
+                    params![id],
+                )?;
+            }
+            Ok((id, Some(prev_state)))
+        } else {
+            Ok((id, None))
+        }
     }
 
     // ----------------------------------------------------------------------
@@ -1384,6 +1425,28 @@ impl Database {
         Ok(results)
     }
 
+    /// (category, rel_path) pairs for every file download currently in
+    /// the `failed` state. Backs the per-file failed-file gauge.
+    pub fn list_failed_files(&self) -> anyhow::Result<Vec<(String, String)>> {
+        let conn = self.conn.lock().unwrap();
+        let mut stmt = conn.prepare(
+            "SELECT d.category, fd.rel_path \
+             FROM file_downloads fd \
+             JOIN directories d ON d.id = fd.dir_id \
+             WHERE fd.state = 'failed' \
+             ORDER BY d.category, fd.rel_path"
+        )?;
+        let rows = stmt.query_map([], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+
+        let mut results = Vec::new();
+        for row in rows {
+            results.push(row?);
+        }
+        Ok(results)
+    }
+
     // ----------------------------------------------------------------------
     // Metadata cache (durable, SQLite-backed)
     //
@@ -1560,6 +1623,64 @@ mod tests {
 
         let detected = db.get_directories_in_state(DirectoryState::Detected).unwrap();
         assert_eq!(detected.len(), 1);
+    }
+
+    /// A manifest change re-arms the directory's `failed` file rows so
+    /// the download pool retries them. Without this, `claim_file` can
+    /// never pick up a once-failed file: it only claims `detected` rows.
+    #[test]
+    fn test_upsert_manifest_change_rearms_failed_files() {
+        let db = in_memory_db();
+        db.upsert_directory("movies", "/srv/data/media/movies/Foo", "/staging/Movies/Foo", "hash123").unwrap();
+        db.upsert_file_downloads_row(1, "a.mkv").unwrap();
+        db.upsert_file_downloads_row(1, "b.mkv").unwrap();
+        db.upsert_file_downloads_row(1, "c.mkv").unwrap();
+
+        let claimed = db.claim_file().unwrap().unwrap();
+        db.set_file_failed(claimed.id, "sha256 mismatch").unwrap();
+        let failed_before = db.count_files_in_state(1, FileState::Failed).unwrap();
+        assert_eq!(failed_before, 1);
+
+        db.upsert_directory("movies", "/srv/data/media/movies/Foo", "/staging/Movies/Foo", "hash456").unwrap();
+
+        assert_eq!(db.count_files_in_state(1, FileState::Failed).unwrap(), 0);
+        assert_eq!(db.count_files_in_state(1, FileState::Detected).unwrap(), 3);
+    }
+
+    /// An unchanged manifest must not re-arm `failed` file rows: the
+    /// upsert leaves the directory untouched in that case, and a blind
+    /// reset would re-download files the pipeline already decided to
+    /// give up on while the directory sits in a later phase.
+    #[test]
+    fn test_upsert_unchanged_manifest_keeps_failed_files() {
+        let db = in_memory_db();
+        db.upsert_directory("movies", "/srv/data/media/movies/Foo", "/staging/Movies/Foo", "hash123").unwrap();
+        db.upsert_file_downloads_row(1, "a.mkv").unwrap();
+        db.upsert_file_downloads_row(1, "b.mkv").unwrap();
+
+        let claimed = db.claim_file().unwrap().unwrap();
+        db.set_file_failed(claimed.id, "failed to stat remote file").unwrap();
+        assert_eq!(db.count_files_in_state(1, FileState::Failed).unwrap(), 1);
+
+        db.upsert_directory("movies", "/srv/data/media/movies/Foo", "/staging/Movies/Foo", "hash123").unwrap();
+
+        assert_eq!(db.count_files_in_state(1, FileState::Failed).unwrap(), 1);
+    }
+
+    /// The `sync_failed → detected` recovery in `upsert_directory` re-arms
+    /// `failed` file rows the same way a manifest change does.
+    #[test]
+    fn test_upsert_sync_failed_recovery_rearms_failed_files() {
+        let db = in_memory_db();
+        db.upsert_directory("movies", "/srv/data/media/movies/Foo", "/staging/Movies/Foo", "hash123").unwrap();
+        db.upsert_file_downloads_row(1, "a.mkv").unwrap();
+        let claimed = db.claim_file().unwrap().unwrap();
+        db.set_file_failed(claimed.id, "connection reset").unwrap();
+
+        db.set_directory_error(1, DirectoryState::SyncingFailed, "sync dropped").unwrap();
+        db.upsert_directory("movies", "/srv/data/media/movies/Foo", "/staging/Movies/Foo", "hash123").unwrap();
+
+        assert_eq!(db.count_files_in_state(1, FileState::Failed).unwrap(), 0);
     }
 
     #[test]
@@ -2244,6 +2365,34 @@ mod tests {
 
         // The cascade should have taken the hash row with it.
         assert!(db.get_expected_hash(dir_id, "a.mkv").unwrap().is_none());
+    }
+
+    /// Same cascade contract for `file_downloads`. This is the one the
+    /// production DB actually violated at some point: FK enforcement
+    /// used to be off, so a batch-cleared `directories` table left
+    /// thousands of orphan `file_downloads` rows behind, invisible to
+    /// every join-based read path.
+    #[test]
+    fn test_file_downloads_cascade_on_directory_delete() {
+        let db = in_memory_db();
+        let dir_id = make_file_dir(&db, 2);
+
+        db.conn.lock().unwrap()
+            .execute("DELETE FROM directories WHERE id = ?1", params![dir_id])
+            .unwrap();
+
+        let n: i64 = db.conn.lock().unwrap()
+            .query_row(
+                "SELECT COUNT(*) FROM file_downloads WHERE dir_id = ?1",
+                params![dir_id],
+                |r| r.get(0),
+            )
+            .unwrap();
+        assert_eq!(n, 0, "file_downloads rows must cascade with their directory");
+
+        // Inserting a row for a missing parent must fail outright.
+        let err = db.upsert_file_downloads_row(999999, "orphan.mkv");
+        assert!(err.is_err(), "FK enforcement should reject orphan inserts");
     }
 
     /// Regression test for the physalis 2026-06-14 incident: an
