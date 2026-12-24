@@ -23,8 +23,13 @@ sql() {
     ssh "$HOST" "docker exec media-pipeline sqlite3 -readonly -header -column \"$DB_PATH\" \"$1\""
 }
 
+# sql_values: bare values, one row per line, for building ID lists.
+sql_values() {
+    ssh "$HOST" "docker exec media-pipeline sqlite3 -readonly \"$DB_PATH\" \"$1\""
+}
+
 echo "=== Matching directories on $HOST ==="
-DIR_IDS=$(sql "SELECT id FROM directories WHERE staging_path LIKE '%$FRAGMENT%';")
+DIR_IDS=$(sql_values "SELECT id FROM directories WHERE staging_path LIKE '%$FRAGMENT%';")
 
 if [[ -z "$DIR_IDS" ]]; then
     echo "No directories match '$1'."

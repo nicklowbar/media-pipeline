@@ -147,6 +147,10 @@ Read-only check scripts (`scripts/check-*.sh`, all taking an optional hostname d
 | `check-recent.sh` | Recently moved-to-library directories, library inventory by category |
 | `check-dir.sh <fragment>` | Drilldown on one directory: row, per-file states, hash coverage |
 
+### Forcing a re-download
+
+`scripts/force-resync.sh [--context NAME] [--yes] <fragment>...` deletes the staged copy and the DB rows of every directory whose `remote_path` contains a fragment, so the next walk re-detects it as new. The pipeline container must be stopped first (`docker --context deploy-physalis stop media-pipeline`). The script backs up the DB to `pipeline.db.bak.<timestamp>`, lists what matches, and asks before deleting. The staged copy has to go along with the rows: with no recorded hash, the walk trusts any staged file whose size matches the remote, partial or not.
+
 ## Library stewardship (Tdarr)
 
 This pipeline drops files into the library as-is. Re-encoding to a target spec (HEVC/x265, the 4K → 1080p → 720p → 480p quality ladder, support for x264 / AVI / DVD-ISO inputs) is handled by [Tdarr](https://home.tdarr.info/), which walks the library periodically and re-encodes anything that doesn't match its configured health check.
